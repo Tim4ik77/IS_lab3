@@ -1,0 +1,58 @@
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8080}
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://127.0.0.1:5432/tickets}
+    username: ${DB_USER:tickets}
+    password: ${DB_PASSWORD:tickets_local}
+    initial-size: 2
+    min-idle: 2
+    max-active: 16
+    max-wait: 3000
+    connect-timeout: 2000
+    socket-timeout: 10000
+    validation-query: SELECT 1
+    validation-query-timeout: 2
+    test-on-borrow: true
+    test-on-return: false
+    test-while-idle: true
+    time-between-eviction-runs-millis: 30000
+    min-evictable-idle-time-millis: 300000
+    keep-alive: true
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      jakarta.persistence.sharedCache.mode: ENABLE_SELECTIVE
+      hibernate.connection.handling_mode: DELAYED_ACQUISITION_AND_HOLD
+      hibernate.cache.use_second_level_cache: true
+      hibernate.cache.use_query_cache: false
+      hibernate.cache.region.factory_class: jcache
+      hibernate.javax.cache.provider: org.ehcache.jsr107.EhcacheCachingProvider
+      hibernate.javax.cache.uri: /ehcache.xml
+      hibernate.javax.cache.missing_cache_strategy: fail
+      hibernate.generate_statistics: true
+      hibernate.session.events.log: false
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 6MB
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+      fail-on-numbers-for-enums: true
+      accept-float-as-int: false
+app:
+  cache:
+    log-statistics: ${CACHE_LOG_STATISTICS:false}
+  imports:
+    endpoint: ${S3_ENDPOINT:http://127.0.0.1:9000}
+    access-key: ${S3_ACCESS_KEY:tickets-local}
+    secret-key: ${S3_SECRET_KEY:tickets-local-secret}
+    bucket: ${S3_BUCKET:ticket-imports}
+    region: ${S3_REGION:us-east-1}
+    recovery-interval-ms: 5000
+    stale-after: ${IMPORT_STALE_AFTER:2m}
+    demo-faults: ${IMPORT_DEMO_FAULTS:false}

@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+runtime=${LAB3_RUNTIME:-"$HOME/.local/share/tickets-lab3"}
+pg_bin=${PG_BIN:-$(pg_config --bindir)}
+pg_port=${LAB3_PG_PORT:-55433}
+s3_port=${LAB3_S3_PORT:-8333}
+export SERVER_PORT=${SERVER_PORT:-8080}
+export DB_URL="jdbc:postgresql://127.0.0.1:$pg_port/tickets"
+export DB_USER=tickets DB_PASSWORD=${DB_PASSWORD:-tickets_local}
+export PGHOST=127.0.0.1 PGPORT="$pg_port" PGUSER="$DB_USER" PGPASSWORD="$DB_PASSWORD"
+export S3_ENDPOINT="http://127.0.0.1:$s3_port" S3_BUCKET=${S3_BUCKET:-ticket-imports}
+export S3_ACCESS_KEY=${S3_ACCESS_KEY:-tickets-local} S3_SECRET_KEY=${S3_SECRET_KEY:-tickets-local-secret}
+export S3_REGION=us-east-1
+jar="$root/backend/target/tickets-1.0.0.jar"
+mkdir -p "$runtime"
+chmod 700 "$runtime"
+runtime=$(cd "$runtime" && pwd)
+weed="$runtime/bin/weed-4.55"
+
+build() {
+    (cd frontend && npx --yes --package=node@22 -c 'npm ci --no-audit --no-fund && npm run build')
+    (cd backend && sh mvnw -B -ntp clean package)
+}
+
+install_storage() {
+    if [[ -x "$weed" ]]; then return; fi
+    local arch hash archive
+    case $(uname -m) in
+        x86_64) arch=amd64; hash=f156c609eeaf9e5fcfeea33fd70411222005f83760aa95893c9d58eff006b45c ;;
+        aarch64) arch=arm64; hash=ced87c09a2a5e87c7c94fd25e36c421670b97fded064026738a69f13ee8c7b96 ;;
+        *) echo 'Seed SeaweedFS 4.55 for this architecture in the lab runtime bin directory.' >&2; return 1 ;;
+    esac
+    mkdir -p "$runtime/bin"
+    archive="$runtime/seaweedfs-4.55.tar.gz"
+    curl -fLsS --retry 2 "https://github.com/seaweedfs/seaweedfs/releases/download/4.55/linux_$arch.tar.gz" -o "$archive"
+    printf '%s  %s\n' "$hash" "$archive" | sha256sum -c -
+    tar -xzf "$archive" -O weed > "$weed"
+    chmod 755 "$weed"
+}
+
+pg_running() { "$pg_bin/pg_ctl" -D "$runtime/pg" status >/dev/null 2>&1; }
+
+start_pg() {
+    if [[ ! -f "$runtime/pg/PG_VERSION" ]]; then
+        "$pg_bin/initdb" -D "$runtime/pg" -U "$DB_USER" --auth-local=trust --auth-host=scram-sha-256 \
+            --pwfile=<(printf '%s\n' "$DB_PASSWORD")
+    fi
+    if ! pg_running; then
+        "$pg_bin/pg_ctl" -D "$runtime/pg" -l "$runtime/postgres.log" \
+            -o "-h 127.0.0.1 -p $pg_port -k '$runtime'" -w start
+    fi
+    if [[ -f "$runtime/schema-ready" ]]; then return; fi
+    if [[ $(psql -XAt -d postgres -c "SELECT 1 FROM pg_database WHERE datname = 'tickets'") != 1 ]]; then
+        createdb tickets
+    fi
+    if [[ $(psql -XAt -d tickets -c "SELECT to_regclass('public.ticket') IS NOT NULL") == f ]]; then
+        psql -X -v ON_ERROR_STOP=1 -d tickets -f create_db.sql
+    fi
+    psql -X -v ON_ERROR_STOP=1 -d tickets -f migrations/002_import.sql -f migrations/003_lab3.sql
+    touch "$runtime/schema-ready"
+}
+
+running() {
+    local pid marker
+    [[ -s "$runtime/$1.pid" ]] || return 1
+    read -r pid < "$runtime/$1.pid"
+    [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/cmdline" ]] || return 1
+    if [[ "$1" == app ]]; then marker="$jar"; else marker="-dir=$runtime/s3"; fi
+    grep -Fxq -- "$marker" <(tr '\0' '\n' < "/proc/$pid/cmdline")
+}
+
+stop_process() {
+    local pid
+    if ! running "$1"; then return; fi
+    read -r pid < "$runtime/$1.pid"
+    kill "$pid"
+    for ((attempt=0; attempt<100; attempt++)); do
+        if ! running "$1"; then rm -f "$runtime/$1.pid"; return; fi
+        sleep .2
+    done
+    echo "$1 has not exited (PID $pid)" >&2
+    return 1
+}
+
+s3() {
+    local path=$1
+    shift
+    curl --fail-with-body --silent --show-error --max-time 4 --aws-sigv4 "aws:amz:$S3_REGION:s3" \
+         --user "$S3_ACCESS_KEY:$S3_SECRET_KEY" "$S3_ENDPOINT/$S3_BUCKET$path" "$@"
+}
+
+start_s3() {
+    if running s3; then return; fi
+    install_storage
+    mkdir -p "$runtime/s3"
+    AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$S3_SECRET_KEY" \
+        nohup "$weed" mini "-dir=$runtime/s3" "-bucket=$S3_BUCKET" \
+        -ip=127.0.0.1 -ip.bind=127.0.0.1 "-s3.port=$s3_port" \
+        -webdav=false -admin.ui=false -s3.iam=false -s3.port.iceberg=0 -s3.port.lance=0 \
+        > "$runtime/s3.log" 2>&1 </dev/null &
+    echo "$!" > "$runtime/s3.pid"
+    for ((attempt=0; attempt<60; attempt++)); do
+        if s3 '/.lab3-ready' -X PUT --data-binary 'ready' >/dev/null 2>&1 &&
+           s3 '/.lab3-ready' -X DELETE >/dev/null 2>&1; then return; fi
+        sleep .5
+    done
+    echo "S3 startup failed. See $runtime/s3.log." >&2
+    return 1
+}
+
+start_app() {
+    if running app; then return; fi
+    [[ -f "$jar" ]] || { echo 'Run scripts/lab3 build first.' >&2; return 1; }
+    nohup java -jar "$jar" > "$runtime/app.log" 2>&1 </dev/null &
+    echo "$!" > "$runtime/app.pid"
+    for ((attempt=0; attempt<60; attempt++)); do
+        if curl -fsS --max-time 2 "http://127.0.0.1:$SERVER_PORT/" >/dev/null 2>&1 && running app; then
+            echo "Lab 3 is running at http://127.0.0.1:$SERVER_PORT"
+            return
+        fi
+        running app || break
+        sleep .5
+    done
+    echo "App startup failed. See $runtime/app.log." >&2
+    return 1
+}
+
+case "${1:-} ${2:-}" in
+    'build ') build ;;
+    'start ') start_pg; start_s3; start_app ;;
+    'start pg') start_pg ;;
+    'start s3') start_s3 ;;
+    'start app') start_app ;;
+    'stop ') exit_code=0; stop_process app || exit_code=1; stop_process s3 || exit_code=1
+        if pg_running; then "$pg_bin/pg_ctl" -D "$runtime/pg" -m fast -w stop || exit_code=1; fi
+        exit "$exit_code" ;;
+    'stop app') stop_process app ;;
+    'stop s3') stop_process s3 ;;
+    'stop pg') if pg_running; then "$pg_bin/pg_ctl" -D "$runtime/pg" -m fast -w stop; fi ;;
+    'status ')
+        for component in app s3 pg; do
+            if { [[ "$component" == pg ]] && pg_running; } || { [[ "$component" != pg ]] && running "$component"; }; then
+                echo "$component running"
+            else
+                echo "$component stopped"
+            fi
+        done ;;
+    'psql '*) shift; exec psql -X -v ON_ERROR_STOP=1 -d tickets "$@" ;;
+    'objects ') s3 '?list-type=2&prefix=imports%2F' ;;
+    *) echo "Usage: $0 {build|start [pg|s3|app]|stop [pg|s3|app]|status|psql [args]|objects}" >&2; exit 2 ;;
+esac

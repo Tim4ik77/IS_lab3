@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config xmlns="http://www.ehcache.org/v3">
+    <cache-template name="reference">
+        <expiry><ttl unit="minutes">10</ttl></expiry>
+        <resources><heap unit="entries">512</heap></resources>
+    </cache-template>
+    <cache alias="ru.example.tickets.entity.Event" uses-template="reference"/>
+    <cache alias="ru.example.tickets.entity.Venue" uses-template="reference"/>
+</config>

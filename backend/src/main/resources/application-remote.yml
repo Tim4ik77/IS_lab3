@@ -1,0 +1,5 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://${DB_HOST:pg}:${DB_PORT:5432}/${DB_NAME:studs}?currentSchema=${DB_SCHEMA:ticket_lab1}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}

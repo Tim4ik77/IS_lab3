@@ -1,0 +1,6 @@
+* text=auto
+backend/mvnw text eol=lf
+*.cmd text eol=crlf
+
+scripts/lab3 text eol=lf
+tests/verify-import.sh text eol=lf
